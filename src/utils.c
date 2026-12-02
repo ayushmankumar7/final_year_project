@@ -1,59 +1,50 @@
 /*
-* @brief utils file contains all the unitlities functions
+* @brief Utilities: thread control and colour conversion for display
 * @author Ayushman Kumar
-* @date 08-04-2022
 */
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+#include "fsrcnn_internal.h"
 
-#include "../includes/utils.h"
+static int g_threads = 0; /* 0 = all cores */
 
-/*
-* @brief Returns the Maximum between 2 double numbers
-* @param a,b double numbers
-* @return Maximum of a and b
-*/
-double Max(double a, double b)
-{
-    return a > b ? a : b;
+FSRCNN_API int fsrcnn_num_procs(void) {
+#ifdef _OPENMP
+    return omp_get_num_procs();
+#else
+    return 1;
+#endif
 }
 
-/*
-* @brief Returns the Minimum between 2 double numbers
-* @param a,b double numbers
-* @return Minimum of a and b
-*/
-double Min(double a, double b)
-{
-    return a < b ? a : b;
+FSRCNN_API void fsrcnn_set_threads(int n) {
+    g_threads = n > 0 ? n : 0;
 }
 
-/*
-* @brief Converts a double image to uint8 image
-* @param img double image, output uint8 image, rows, cols of the image   
-* @return void
-*/
-void double_to_uint8(double *img, unsigned char *uint8_img, int cols, int rows){
-    int c;
-    for (int i = 0; i < rows; i++)
-    {
-        for (int j = 0; j < cols; j++)
-        {   
-            c = i * cols + j;
-            if (*(img + c) < 0){
-                *(uint8_img + c) = 0;
-            }
-            else if (*(img + c) > 255){
-                *(uint8_img + c) = 255;
-            }
-            
-            for (int k = 0; k < 255; k++){
-                if (*(img + c) >= k && *(img + c) < (k + 0.5)){
-                    *(uint8_img + c) = k;
-                }
-                if (*(img + c) >= (k + 0.5) && *(img + c) < (k + 1)){
-                    *(uint8_img + c) = k + 1;
-                }
-            }
+FSRCNN_API int fsrcnn_get_threads(void) {
+    return g_threads > 0 ? g_threads : fsrcnn_num_procs();
+}
+
+static inline uint8_t clamp_u8(int v) {
+    return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+}
+
+FSRCNN_API void fsrcnn_i420_to_rgb(const uint8_t *y, int y_stride, const uint8_t *u, const uint8_t *v,
+                                   int c_stride, int width, int height, uint8_t *rgb, int rgb_stride) {
+    int row;
+    #pragma omp parallel for schedule(static) num_threads(fsrcnn_get_threads())
+    for (row = 0; row < height; row++) {
+        const uint8_t *yr = y + (size_t)row * y_stride;
+        const uint8_t *ur = u + (size_t)(row / 2) * c_stride;
+        const uint8_t *vr = v + (size_t)(row / 2) * c_stride;
+        uint8_t *out = rgb + (size_t)row * rgb_stride;
+        for (int x = 0; x < width; x++) {
+            /* 16.16 fixed point: 1.164, 1.596, 0.392, 0.813, 2.017 */
+            const int c = ((int)yr[x] - 16) * 76284;
+            const int d = (int)ur[x / 2] - 128, e = (int)vr[x / 2] - 128;
+            out[3 * x + 0] = clamp_u8((c + 104595 * e + 32768) >> 16);
+            out[3 * x + 1] = clamp_u8((c - 25690 * d - 53280 * e + 32768) >> 16);
+            out[3 * x + 2] = clamp_u8((c + 132186 * d + 32768) >> 16);
         }
-
     }
 }

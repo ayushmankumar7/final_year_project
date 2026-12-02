@@ -1,204 +1,167 @@
 /*
-* @brief Neural Network related Operations included in ops.c
+* @brief Neural network operations: padding, convolution + PReLU, 2x deconvolution
 * @author Ayushman Kumar
-* @date 08-04-2022
+*
+* Feature maps are stored as stacks of padded float planes. Convolutions read
+* the replicated border directly, so the inner loops have no bounds checks and
+* vectorise; work is split across threads by (output channel, row).
 */
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include "fsrcnn_internal.h"
 
-#include "../includes/ops.h"
+#if defined(__GNUC__) || defined(__clang__)
+#define RESTRICT __restrict__
+#elif defined(_MSC_VER)
+#define RESTRICT __restrict
+#else
+#define RESTRICT
+#endif
 
-/*
-* @brief Pad images for a given pad size
-* @param img : Image to be padded
-* @param pad_size : Size of padding
-* @param img+pad : Padded image
-* @param rows : Number of rows in image
-* @param cols : Number of columns in image
-* @return void
-*/
-void pad_image(double *img, double *img_pad, int rows, int cols, int pad_size){
-    int cols_pad = cols + (2 * pad_size);
-    int rows_pad = rows + (2 * pad_size);
-    int c, c_pad;
+int fmap_alloc(fmap *m, int ch, int w, int h, int pad) {
+    m->ch = ch; m->w = w; m->h = h; m->pad = pad;
+    m->stride = w + 2 * pad;
+    m->plane = (size_t)m->stride * (size_t)(h + 2 * pad);
+    m->data = (float *)calloc((size_t)ch * m->plane, sizeof(float));
+    return m->data != NULL;
+}
 
-    // Central Pixels
-    for (int i = pad_size; i < rows_pad - pad_size; i++) {
-        for (int j = pad_size; j < cols_pad - pad_size; j++) {
-            c = (i - pad_size) * cols + (j - pad_size);
-            c_pad = i * cols_pad + j;
-            img_pad[c_pad] = img[c];
+void fmap_free(fmap *m) {
+    free(m->data);
+    m->data = NULL;
+}
+
+/* Fill the border of every plane by replicating the nearest edge pixel
+ * (top, bottom, left, right and corners). */
+void fmap_pad_replicate(fmap *m) {
+    const int p = m->pad, w = m->w, h = m->h;
+    if (p == 0) return;
+    int c; /* declared outside the loop for OpenMP 2.0 (MSVC) */
+    #pragma omp parallel for schedule(static) num_threads(fsrcnn_get_threads())
+    for (c = 0; c < m->ch; c++) {
+        for (int y = 0; y < h; y++) {
+            float *row = fmap_row(m, c, y);
+            for (int k = 1; k <= p; k++) {
+                row[-k] = row[0];
+                row[w - 1 + k] = row[w - 1];
+            }
         }
-    }
-
-    // Top and Bottom Rows
-    for (int j = pad_size; j< cols_pad - pad_size; j++){
-        for (int k = 0; k<pad_size; k++){
-            
-            c_pad = j + k * cols_pad;
-            c = j - pad_size; 
-            img_pad[c_pad] = img[c];
-        }
-    }
-
-    // Left and Right Columns
-    for (int i = pad_size; i<rows_pad - pad_size; i++){
-        for (int k = 0; k<pad_size; k++){
-            // Left Column
-            c_pad = i * cols_pad + k;
-            c = (i - pad_size) * cols;
-            img_pad[c_pad] = img[c];
-
-            // Right Column
-            c_pad = i * cols_pad + (cols_pad - 1 - k);
-            c = (i - pad_size) * cols + (cols - 1);
-            img_pad[c_pad] = img[c];
-        }
-    }
-
-    // Corner Pixels
-    for (int k1 = 0; k1 < pad_size; k1++){
-        for (int k2=0; k2 < pad_size; k2++){
-            // Upper Left Corner
-            c_pad = k1 * cols_pad + k2;
-            img_pad[c_pad] = *(img);
-
-            // Upper Right Corner
-            c_pad = k1 * cols_pad + (cols_pad - 1 - k2);
-            img_pad[c_pad] = *(img + (cols - 1));
-
-            // Lower Left Corner
-            c_pad = (rows_pad - 1 - k1) * cols_pad + k2;
-            img_pad[c_pad] = *(img + ((rows - 1) *cols));
-
-            // Lower Right Corner
-            c_pad = (rows_pad - 1 - k1) * cols_pad + (cols_pad - 1 - k2);
-            img_pad[c_pad] = *(img + ((rows - 1) *cols) + (cols - 1));
+        const size_t bytes = (size_t)m->stride * sizeof(float);
+        float *top = fmap_row(m, c, 0) - p, *bot = fmap_row(m, c, h - 1) - p;
+        for (int k = 1; k <= p; k++) {
+            memcpy(top - (size_t)k * m->stride, top, bytes);
+            memcpy(bot + (size_t)k * m->stride, bot, bytes);
         }
     }
 }
 
-/*
-* @brief Pad images for a given pad size
-* @param img : Image to be padded
-* @param pad_size : Size of padding
-* @param img+pad : Padded image
-* @param rows : Number of rows in image
-* @param cols : Number of columns in image
-* @return void
-*/
-void imfilter(double *img, double *kernel, double *img_fltr, int rows, int cols, int pad_size){
-    int cols_pad = cols + 2 * pad_size;
-	int rows_pad = rows + 2 * pad_size;
-	int i, j, cnt, cnt_pad, c_kernel, k1, k2;
-	double sum;
+/* Zero the outermost ring of the border (used by the deconvolution, which
+ * sees a 1-pixel replicated border plus implicit zeros beyond it). */
+void fmap_zero_outer_ring(fmap *m) {
+    const int p = m->pad, w = m->w, h = m->h;
+    if (p == 0) return;
+    for (int c = 0; c < m->ch; c++) {
+        float *top = fmap_row(m, c, -p) - p, *bot = fmap_row(m, c, h - 1 + p) - p;
+        memset(top, 0, (size_t)m->stride * sizeof(float));
+        memset(bot, 0, (size_t)m->stride * sizeof(float));
+        for (int y = -p; y < h + p; y++) {
+            float *row = fmap_row(m, c, y);
+            row[-p] = 0.0f;
+            row[w - 1 + p] = 0.0f;
+        }
+    }
+}
 
-	double *img_pad = (double *)malloc(rows_pad * cols_pad * sizeof(double));
-	pad_image(img, img_pad, rows, cols, pad_size);
+/* out[o] = PReLU(bias[o] + sum_c conv(in[c], w[o][c])), "same" size, k odd.
+ * Reads up to k/2 pixels into in's border, which must already be filled. */
+void conv2d_prelu(const fmap *in, fmap *out, int k, const float *wts, const float *bias,
+                  float prelu) {
+    const int r = k / 2, w = in->w, h = in->h;
+    const int in_ch = in->ch, out_ch = out->ch;
 
-	for (i = pad_size; i < rows_pad - pad_size; i++){
-	    for (j = pad_size; j < cols_pad - pad_size; j++){
-            cnt = (i - pad_size)*cols + (j - pad_size); 
-            sum = 0;
-            c_kernel = 0; 
-            for (k1 = -pad_size; k1 <= pad_size; k1++){
-                for (k2 = -pad_size; k2 <= pad_size; k2++){
-                    {
-                        cnt_pad = (i + k1)*cols_pad + j + k2; 
-                        sum = sum + (*(img_pad + cnt_pad))*(*(kernel + c_kernel));
-                        c_kernel++;
+    /* One task per (output channel, row); a single flat loop instead of
+     * collapse(2) so it also parallelises under MSVC's OpenMP 2.0. */
+    const int ntasks = out_ch * h;
+    int t;
+    #pragma omp parallel for schedule(static) num_threads(fsrcnn_get_threads())
+    for (t = 0; t < ntasks; t++) {
+        {
+            const int o = t / h, y = t % h;
+            float *RESTRICT orow = fmap_row(out, o, y);
+            const float b = bias[o];
+            for (int x = 0; x < w; x++) orow[x] = b;
+
+            const float *wo = wts + (size_t)o * in_ch * k * k;
+            for (int c = 0; c < in_ch; c++) {
+                for (int ky = 0; ky < k; ky++) {
+                    const float *irow = fmap_row(in, c, y + ky - r) - r;
+                    const float *wk = wo + ((size_t)c * k + ky) * k;
+                    for (int kx = 0; kx < k; kx++) {
+                        const float wv = wk[kx];
+                        const float *RESTRICT src = irow + kx;
+                        for (int x = 0; x < w; x++) orow[x] += wv * src[x];
                     }
                 }
             }
-            *(img_fltr + cnt) = sum;
-        }
-    }
-
-	free(img_pad);
-	img_pad = NULL;
-}
-
-/*
-* @brief Add Feature maps
-* @param img_fltr_sum : pointer to current feature map
-* @param img_fltr_crnt : pointer to the cumulutive feature map
-* @param rows : Number of rows in image
-* @param cols : Number of columns in image
-* @return void
-*/
-void imadd(double *img_fltr_sum, double *img_fltr_crnt, int cols, int rows){
-	int cnt = 0;
-	for (int i = 0; i < rows;i++){
-	    for (int j = 0; j < cols; j++){
-            {
-                cnt = i*cols + j;
-                *(img_fltr_sum + cnt) = *(img_fltr_sum + cnt) + *(img_fltr_crnt + cnt);
+            for (int x = 0; x < w; x++) {
+                const float v = orow[x];
+                orow[x] = v > 0.0f ? v : prelu * v;
             }
         }
     }
 }
 
-/*
-* @brief Deconvolution Operation
-* @param img_input : Input image
-* @param img_output : Output image
-* @param kernel : Kernel for convolution
-* @param rows : Number of rows in image
-* @param cols : Number of columns in image
-* @param stride : Size of stride
-* @return void
-*/
-void deconv(double *img_input, double *img_output, double *kernel, int cols, int rows, int stride){
-	int border = 1;
-	int fsize = 9;
-	int rows_pad = rows + 2 * border;
-	int cols_pad = cols + 2 * border;
-	double *img_input_padded = (double *)malloc(rows_pad * cols_pad * sizeof(double));
-	pad_image(img_input, img_input_padded, rows, cols, border);
-	
-	int rows_out_pad = rows_pad * stride;
-	int cols_out_pad = cols_pad * stride;
-	double *img_output_tmp = (double *)calloc((rows_out_pad + fsize - 1)* (cols_out_pad + fsize - 1), sizeof(double));
-	double *kernel_modif = (double *)malloc(fsize * fsize * sizeof(double));
+static inline uint8_t to_u8(float v01) {
+    /* scale to 0..255 and round half up, clamped */
+    float v = floorf(v01 * 255.0f + 0.5f);
+    if (v <= 0.0f) return 0;
+    if (v >= 255.0f) return 255;
+    return (uint8_t)v;
+}
 
-	int idx, idy;
-	for (int i = 0; i < rows_pad; i++){
-        for (int j = 0; j < cols_pad; j++)
-        {
-            int cnt_img = i*cols_pad + j;
-            idx = i*stride;
-            idy = j*stride;
-            int cnt_img_output = idx*(cols_out_pad + fsize - 1) + idy;
-            int cnt_kernel = 0;
-            for (int k_r = 0; k_r < fsize; k_r++)
+/* 9x9 transposed convolution, stride 2, summed over all input channels.
+ *
+ * Gather form of the original scatter implementation: output pixel
+ * (2a+py, 2b+px) receives kernel taps (py+2m, px+2n) from input pixel
+ * (a+2-m, b+2-n), with in's border holding 1 replicated ring + 1 zero ring.
+ * `in` must have pad == 2. Output is written as 8-bit (x255, rounded). */
+void deconv2x_to_u8(const fmap *in, const float *wts, float bias, uint8_t *dst, int dst_stride) {
+    const int w = in->w, h = in->h, ch = in->ch;
+
+    #pragma omp parallel num_threads(fsrcnn_get_threads())
+    {
+        float *acc = (float *)malloc(2 * (size_t)w * sizeof(float));
+        int t; /* one task per output row: (row parity py, input row a) */
+        #pragma omp for schedule(static)
+        for (t = 0; t < 2 * h; t++) {
             {
-            for (int k_c = 0; k_c < fsize; k_c++)
-            {
-                cnt_kernel = k_r*fsize + k_c;
-                *(kernel_modif + cnt_kernel) = (*(kernel + cnt_kernel))*(*(img_input_padded + cnt_img));
-                *(img_output_tmp + cnt_img_output + k_c) = *(img_output_tmp + cnt_img_output + k_c) + *(kernel_modif + cnt_kernel);
-                
+                const int py = t / h, a = t % h;
+                if (!acc) continue;
+                for (int px = 0; px < 2; px++) {
+                    float *RESTRICT ac = acc + (size_t)px * w;
+                    for (int b = 0; b < w; b++) ac[b] = bias;
+                    const int mmax = py ? 4 : 5, nmax = px ? 4 : 5;
+                    for (int c = 0; c < ch; c++) {
+                        const float *wc = wts + (size_t)c * 81;
+                        for (int m = 0; m < mmax; m++) {
+                            const float *irow = fmap_row(in, c, a + 2 - m) + 2;
+                            const float *wr = wc + (py + 2 * m) * 9 + px;
+                            for (int n = 0; n < nmax; n++) {
+                                const float wv = wr[2 * n];
+                                const float *RESTRICT src = irow - n;
+                                for (int b = 0; b < w; b++) ac[b] += wv * src[b];
+                            }
+                        }
+                    }
+                }
+                uint8_t *drow = dst + (size_t)(2 * a + py) * dst_stride;
+                for (int b = 0; b < w; b++) {
+                    drow[2 * b] = to_u8(acc[b]);
+                    drow[2 * b + 1] = to_u8(acc[w + b]);
+                }
             }
-            cnt_img_output = cnt_img_output + (cols_out_pad + fsize - 1);
-            }            
         }
+        free(acc);
     }
-
-	int rows_out = rows*stride;
-	int cols_out = cols*stride;
-
-	for (int i = 0; i < rows_out; i++){
-        for (int j = 0; j < cols_out; j++){
-            int i_tmp = i + ((fsize + 1) / 2) + stride*border - 1;
-            int j_tmp = j + ((fsize + 1) / 2) + stride*border - 1;
-            int cnt_img_out = i*cols_out + j;
-            int cnt_img_out_tmp = i_tmp*(cols_out_pad + fsize - 1) + j_tmp; // (cols-pad+fsize-1) is the number of columns in the img_out_tmp
-            *(img_output + cnt_img_out) = *(img_output_tmp + cnt_img_out_tmp);
-        }
-    }
-
-	free(img_input_padded); 
-    img_input_padded = NULL;
-	free(img_output_tmp); 
-    img_output_tmp = NULL;
-	free(kernel_modif); 
-    kernel_modif = NULL;
 }

@@ -50,3 +50,17 @@ Mkfile.old
 dkms.conf
 *.dblite
 *.yuv
+# Build outputs
+build/
+bin/fsrcnn
+bin/fsrcnn.exe
+bin/fsrcnn.dll
+bin/fsrcnn.so
+bin/fsrcnn.dylib
+*.dll
+__pycache__/
+
+# Downloaded / generated test videos (tools/prepare_video.py)
+share/downloads/
+share/test/
+*.y4m

@@ -1,1 +1,4 @@
 scons
+numpy
+Pillow
+PyQt5

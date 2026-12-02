@@ -1,3 +1,28 @@
+import os
+import sys
+
 print("You are building my Final Year Project (2018-2022)")
-Program("bin/output", [Glob("src/*.c")])
-# SharedLibrary("test/output", [Glob("src/*.c")])
+
+LIB_SOURCES = ["model.c", "ops.c", "video.c", "fsrcnn_weights.c", "utils.c"]
+
+env = Environment(
+    tools=["mingw"] if sys.platform == "win32" else ["default"],
+    ENV=os.environ,
+    CPPPATH=["#includes"],
+    CFLAGS=["-std=c99", "-O3", "-march=native", "-fopenmp", "-Wall", "-Wextra"],
+    LINKFLAGS=["-fopenmp"],
+    LIBS=[] if sys.platform == "win32" else ["m"],
+)
+
+# Command line tool -> bin/fsrcnn(.exe)
+env.VariantDir("build/scons/exe", "src", duplicate=0)
+# On Windows, link statically so fsrcnn.exe/.dll run without the MinGW runtime DLLs.
+env.Program("bin/fsrcnn", ["build/scons/exe/" + f for f in ["main.c"] + LIB_SOURCES],
+            LINKFLAGS=env["LINKFLAGS"] + (["-static"] if sys.platform == "win32" else []))
+
+# Shared library -> bin/fsrcnn.dll / bin/fsrcnn.so (for Python ctypes)
+shenv = env.Clone()
+shenv.Append(CPPDEFINES=["FSRCNN_BUILD_DLL"], CFLAGS=["-fvisibility=hidden"])
+shenv.VariantDir("build/scons/lib", "src", duplicate=0)
+shenv.SharedLibrary("bin/fsrcnn", ["build/scons/lib/" + f for f in LIB_SOURCES], SHLIBPREFIX="",
+                    SHLINKFLAGS=shenv["SHLINKFLAGS"] + (["-static"] if sys.platform == "win32" else []))

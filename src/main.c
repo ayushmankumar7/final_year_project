@@ -1,131 +1,87 @@
-#include "../includes/global.h"
+/*
+* @brief Command line front end
+* @author Ayushman Kumar
+*/
+#ifdef _MSC_VER
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+#include "fsrcnn_internal.h"
 
-int main(int argc, char *argv[]){
-	printf("Welcome to my Final Year Project.\nI hope you like it.\n\nThis File might take some time to execute.\nGood part: You can exit anytime you want using Ctrl+C");
-	char *inFile = argv[1];
-	char *outFile = argv[2];
+static void usage(const char *prog) {
+    fprintf(stderr,
+        "FSRCNN x2 video super-resolution (raw YUV420 / I420)\n\n"
+        "usage: %s [options] input.yuv output.yuv\n\n"
+        "options:\n"
+        "  -s, --size WxH     input frame size (default 176x144, QCIF -> CIF)\n"
+        "  -n, --frames N     convert at most N frames (default: whole file)\n"
+        "  -t, --threads N    number of worker threads (default: all cores)\n"
+        "  -q, --quiet        no progress output\n"
+        "  -h, --help         show this help\n", prog);
+}
 
-	//Upsampler parameters
-	int scale = 2;
+static double now_seconds(void) {
+#ifdef _OPENMP
+    return omp_get_wtime();
+#else
+    return (double)clock() / CLOCKS_PER_SEC;
+#endif
+}
 
-	//Compressed Assault Cube
-	int num = 300; //Number of frames to interpolate
-	int inCols = 176; //Width of input (downsampled) video
-	int inRows = 144; //Height of input (downsampled) video
+int main(int argc, char *argv[]) {
+    int width = 176, height = 144, frames = 0, threads = 0, verbose = 1;
+    const char *paths[2] = {NULL, NULL};
+    int npaths = 0;
 
-	printf("\n\nTotal number of frames to be converted: %d\n", num);
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        const int has_val = i + 1 < argc;
+        if (!strcmp(a, "-h") || !strcmp(a, "--help")) { usage(argv[0]); return 0; }
+        else if ((!strcmp(a, "-s") || !strcmp(a, "--size")) && has_val) {
+            if (sscanf(argv[++i], "%dx%d", &width, &height) != 2) {
+                fprintf(stderr, "error: --size expects WxH, e.g. 176x144\n");
+                return 2;
+            }
+        }
+        else if ((!strcmp(a, "-n") || !strcmp(a, "--frames")) && has_val) frames = atoi(argv[++i]);
+        else if ((!strcmp(a, "-t") || !strcmp(a, "--threads")) && has_val) threads = atoi(argv[++i]);
+        else if (!strcmp(a, "-q") || !strcmp(a, "--quiet")) verbose = 0;
+        else if (a[0] == '-' && a[1] != '\0') {
+            fprintf(stderr, "error: unknown or incomplete option '%s'\n\n", a);
+            usage(argv[0]);
+            return 2;
+        }
+        else if (npaths < 2) paths[npaths++] = a;
+        else { fprintf(stderr, "error: too many arguments\n\n"); usage(argv[0]); return 2; }
+    }
+    if (npaths != 2) { usage(argv[0]); return 2; }
 
-	int outCols = inCols*scale;
-	int outRows = inRows*scale;
+    fsrcnn_set_threads(threads);
 
-	FILE *inFp, *outFp;
+    const double t0 = now_seconds();
+    const int n = fsrcnn_upscale_yuv420_file(paths[0], paths[1], width, height, frames, verbose);
+    const double dt = now_seconds() - t0;
 
-	inFp = fopen(inFile, "rb");
-	if (inFp == NULL)
-	{
-		printf("\n We have null pointer \n");
-	}
-	outFp = fopen(outFile, "wb");
-	if (outFp == NULL)
-	{
-		printf("\n We have null pointer \n");
-	}
-
-	// To read and write each frame in an unsigned character format
-	unsigned char *inBuf = (unsigned char *)malloc(inCols*inRows*sizeof(unsigned char));
-	unsigned char *outBuf = (unsigned char *)malloc(outCols*outRows*sizeof(unsigned char));
-	// To work with each pixel in the range of 0~1
-	double *inBuf_tmp = (double *)malloc(inCols*inRows*sizeof(double));
-	double *outBuf_tmp = (double *)malloc(outCols*outRows*sizeof(double));
-
-	for (int fcnt = 0; fcnt < num; fcnt++)
-	{
-		//////// Interpolate each frame using FSRCNN for Y component and simple repitition for U and V components
-		// Pointer to obtain value of each tpixel of input frame
-		printf("\n\nFrame %d", fcnt);
-		unsigned char *inP = inBuf;
-		double *inP_tmp = inBuf_tmp;
-		// Pointer to obtain value of each pixel of output frame
-		unsigned char *outP = outBuf;
-		double *outP_tmp = outBuf_tmp;
-
-		//Y Component
-		fread(inBuf, sizeof(unsigned char), inCols*inRows, inFp);
-		int i, j;
-
-		for (i = 0; i<inRows; i++)
-		for (j = 0; j<inCols; j++)
-		{
-			int cnt = i*inCols + j;
-			int x = *inP++;
-			*(inP_tmp + cnt) = (double)(x / 255.0);
-		}
-
-		FSRCNN(outP_tmp, inP_tmp, inRows, inCols, scale);
-
-		outP_tmp = outBuf_tmp;
-		
-		for (i = 0; i<inRows*scale; i++){
-			for (j = 0; j<inCols*scale; j++){
-				
-				int cnt = i*inCols*scale + j;
-				*(outP_tmp + cnt) = *(outP_tmp + cnt) * 255;
-			}
-		}
-
-		double_to_uint8( outP_tmp, outP, outCols, outRows);
-
-		fwrite(outBuf, sizeof(unsigned char), outCols*outRows, outFp);
-
-		//U Component
-		fread(inBuf, sizeof(unsigned char), inCols*inRows / 4, inFp);
-
-		inP = inBuf;
-		outP = outBuf;
-
-		for (i = 0; i < inRows / 2; i++){
-			for (j = 0; j < inCols / 2; j++) {
-
-				int cnt = 2 * (i * outCols / 2 + j);
-
-				unsigned char x = *inP++;
-
-				*(outP + cnt) = x;
-				*(outP + cnt + 1) = x;
-				*(outP + cnt + outCols / 2) = x;
-				*(outP + cnt + outCols / 2 + 1) = x;
-			}
-		}
-
-		fwrite(outBuf, sizeof(unsigned char), outCols*outRows / 4, outFp);
-
-		// V COmponent
-		fread(inBuf, sizeof(unsigned char), inCols*inRows / 4, inFp);
-		inP = inBuf;
-		outP= outBuf;
-
-		for (i = 0; i < inRows / 2; i++){
-			for (j = 0; j < inCols / 2; j++){
-
-				int cnt = 2 * (i*outCols / 2 + j);
-
-				unsigned char x = *inP++;
-
-				*(outP + cnt) = x;
-				*(outP + cnt + 1) = x;
-				*(outP + cnt + outCols / 2) = x;
-				*(outP + cnt + outCols / 2 + 1) = x;
-			}
-		}
-		fwrite(outBuf, sizeof(unsigned char), outCols*outRows / 4, outFp);
-	}
-	printf("\nConversion Completed!\n");
-	free(inBuf);
-	inBuf = NULL;
-	free(inBuf_tmp);
-	inBuf_tmp = NULL;
-	free(outBuf);
-	outBuf = NULL;
-	free(outBuf_tmp);
-	outBuf_tmp = NULL;
+    if (n < 0) {
+        if (n == FSRCNN_ERR_OPEN_IN || n == FSRCNN_ERR_OPEN_OUT)
+            fprintf(stderr, "error: %s: %s\n", fsrcnn_strerror(n),
+                    n == FSRCNN_ERR_OPEN_IN ? paths[0] : paths[1]);
+        else
+            fprintf(stderr, "error: %s\n", fsrcnn_strerror(n));
+        return 1;
+    }
+    if (n == 0) {
+        fprintf(stderr, "error: no complete %dx%d frame in %s\n", width, height, paths[0]);
+        return 1;
+    }
+    if (verbose)
+        fprintf(stderr, "done: %d frame(s) in %.2f s (%.1f fps) -> %s\n",
+                n, dt, dt > 0 ? n / dt : 0.0, paths[1]);
+    return 0;
 }
